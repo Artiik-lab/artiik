@@ -30,7 +30,7 @@ jobs:
       # No uv version: setup-uv installs the latest release. Since v7.6 it
       # resolves it from Astral's versions manifest and downloads it from
       # Astral's mirror, without calling the GitHub API.
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: python/uv.lock
@@ -47,7 +47,7 @@ jobs:
         working-directory: python
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
       - run: uv build
       - name: Check that the wheel has no required dependencies
         run: |
