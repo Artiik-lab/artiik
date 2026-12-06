@@ -68,6 +68,7 @@ from artiik.errors import BudgetError
 from artiik.formats import anthropic_messages, openai_chat, openai_responses
 from artiik.formats._json import expect_list, expect_object, plain, to_json, to_object
 from artiik.guard import Trim, trim
+from artiik.memory import MEMORY_TOOL, Memory, MemoryHit
 from artiik.messages import (
     Block,
     Compaction,
@@ -130,6 +131,14 @@ _SYSTEM_KEY: Mapping[Format, str] = {
 COMPACT_AT = 0.75
 """Without ``compact_at``, a context with a budget compacts at this fraction of it."""
 
+RECALL_K = 3
+"""Without ``recall_k``, how many memories go with each user message."""
+
+RECALL_BUDGET = 500
+"""Without ``recall_budget``, the most tokens recalled memories take, about."""
+
+RECALL_LABEL = "Memories from earlier sessions that may help (they may be out of date):"
+
 MAX_BREAKPOINTS = 4
 """The most cache breakpoints an Anthropic request may carry."""
 
@@ -165,6 +174,20 @@ class _Outgoing:
     restated: bool = False
     """Whether they restate everything after a compaction."""
     restatement: Restatement | None = None
+    recall: _Recalled | None = None
+    """The memories recalled for the latest user message, when they go with it."""
+
+
+@dataclass(frozen=True)
+class _Recalled:
+    """Memories recalled for one user message, in the message that carries them."""
+
+    turn: Message
+    """The user message they were recalled for."""
+    message: Message | None
+    """The message that carries them, or ``None`` when nothing was recalled."""
+    keys: tuple[str, ...] = ()
+    """The memories it carries, as ``scope/name@updated``."""
 
 
 @dataclass(frozen=True)
@@ -229,6 +252,12 @@ class Context:
       their size, in tokens. See :mod:`artiik.pins`.
     - ``estimator`` sizes requests before they're sent; ``counter`` makes the
       sizes exact near the budget, at the cost of a count per request.
+    - ``memory`` (:class:`~artiik.memory.Memory`) recalls what earlier
+      sessions kept: on the first request after each user message, the
+      ``recall_k`` memories that best match it go in a message right after
+      it, within ``recall_budget`` tokens, and the memory tool joins the tools
+      unless ``memory_tool`` is false. Answer its calls with
+      :meth:`memory_result`. See :mod:`artiik.memory`.
     - ``trace`` records what the context does.
     """
 
@@ -250,9 +279,19 @@ class Context:
         pin_role: Literal["system", "developer", "user"] | None = None,
         pin_budget: int = PIN_BUDGET,
         ledger: Ledger | None = None,
+        memory: Memory | None = None,
+        recall_k: int = RECALL_K,
+        recall_budget: int = RECALL_BUDGET,
+        memory_tool: bool = True,
         trace: Trace | None = None,
     ) -> None:
         self.api = _api(api)
+        if recall_k < 0:
+            raise ValueError(f"recall_k must be 0 or more, got {recall_k}")
+        if recall_budget <= 0:
+            raise ValueError(
+                f"recall_budget must be a positive number of tokens, got {recall_budget}"
+            )
         if budget is not None and budget <= 0:
             raise ValueError(f"budget must be a positive number of tokens, got {budget}")
         if not 0 < trim_to <= 1:
@@ -278,6 +317,18 @@ class Context:
         self.counter = counter
         self.trim_to = trim_to
         self.trace = trace if trace is not None else Trace()
+        self.memory = memory
+        self.recall_k = recall_k
+        self.recall_budget = recall_budget
+        self.memory_tool = memory_tool
+        if memory is not None and memory.trace is None:
+            memory.trace = self.trace
+        self._recall: _Recalled | None = None
+        """The latest recall, kept so the request and its retries send the same memories."""
+        self._recalled: dict[int, Message] = {}
+        """The user messages whose memories went out, by identity."""
+        self._injected: set[str] = set()
+        """The memories this conversation has already been sent."""
         self.last_usage: Usage | None = None
         self._history: list[Message] = []
         self._tallies: list[Tally] = []
@@ -350,6 +401,8 @@ class Context:
         tools = self._with_fetch(_tools(merged.pop("tools", self.tools)))
         request = self._requests
         self._requests += 1
+        if self.memory is not None:
+            self.memory.request = request
         validate(self.api, self._history)
         fixed = self._fixed(system, tools)
         self._outgoing = self._next_outgoing()
@@ -592,6 +645,24 @@ class Context:
         self.trace.emit("fetch", self._requests, id=requested, found=True)
         return answer(self.api, call.id, content)
 
+    def memory_result(self, call: ToolUse) -> JSONObject:
+        """Answer a memory tool call with the tool result to add, in the provider's format.
+
+        Add it like :meth:`fetch_result`'s::
+
+            for call in ctx.pending_tool_calls():
+                if ctx.memory is not None and ctx.memory.is_tool_call(call):
+                    results.append(ctx.memory_result(call))
+                else:
+                    results.append(run_tool(call))
+        """
+        if self.memory is None:
+            raise ValueError("memory_result() needs a context with a memory")
+        if not self.memory.is_tool_call(call):
+            raise ValueError(f"{call.name!r} isn't a memory tool call")
+        self.memory.request = self._requests
+        return self.memory.tool_result(self.api, call)
+
     def _append(self, message: Message) -> None:
         self._history.append(message)
         self._tallies.append(tally_message(message))
@@ -640,13 +711,18 @@ class Context:
         )
 
     def _with_fetch(self, tools: list[JSONValue] | None) -> list[JSONValue] | None:
-        """The tools, with ``artiik_fetch`` from the first request on when clearing offers it."""
-        if not isinstance(self.clearing, Clearing) or not self.clearing.fetch:
-            return tools
-        present = tools or []
-        if any(_tool_name(self.api, tool) == FETCH_TOOL for tool in present):
-            return tools
-        return [*present, fetch_tool(self.api)]
+        """The tools, with ``artiik_fetch`` when clearing offers it, and the memory tool.
+
+        Both are there from the first request on, so the tools don't change.
+        """
+        present = list(tools or [])
+        names = {name for tool in present if isinstance(name := _tool_name(self.api, tool), str)}
+        added: list[JSONValue] = []
+        if isinstance(self.clearing, Clearing) and self.clearing.fetch and FETCH_TOOL not in names:
+            added.append(fetch_tool(self.api))
+        if self.memory is not None and self.memory_tool and not names & {"memory", MEMORY_TOOL}:
+            added.append(self.memory.tool(self.api))
+        return [*present, *added] if added else tools
 
     def _should_clear(self, size: int) -> bool:
         return isinstance(self.clearing, Clearing) and size > cast(int, self.clear_at)
@@ -981,7 +1057,7 @@ class Context:
         return carried
 
     def _is_own(self, message: Message) -> bool:
-        """Whether a message is a pin message artiik wrote."""
+        """Whether a message is a pin or recall message artiik wrote."""
         return self._own.get(id(message)) is message
 
     def _with_pins(self, system: JSONValue) -> JSONValue:
@@ -1024,6 +1100,10 @@ class Context:
         if text:
             own = (self._pin_message(text),)
             messages.extend(own)
+        recall = self._recall_for_turn()
+        if recall is not None and recall.message is not None:
+            own = (*own, recall.message)
+            messages.append(recall.message)
         return _Outgoing(
             messages=tuple(messages),
             own=own,
@@ -1032,7 +1112,49 @@ class Context:
             carried=len(self._carried),
             restated=self._restate is not None,
             restatement=restated,
+            recall=recall,
         )
+
+    def _recall_for_turn(self) -> _Recalled | None:
+        """The memories for the latest user message: recalled once, if it has text.
+
+        Tool results don't count as a user message: the memories go with what
+        the user wrote, once per turn, so the cached prefix doesn't move.
+        """
+        if self.memory is None or self.recall_k == 0:
+            return None
+        turn = self._latest_user_text()
+        if turn is None or self._recalled.get(id(turn)) is turn:
+            return None
+        if self._recall is not None and self._recall.turn is turn:
+            return self._recall
+        hits = self.memory.recall(turn.text, k=self.recall_k + len(self._injected))
+        lines: list[str] = []
+        keys: list[str] = []
+        for hit in hits:
+            key = _memory_key(hit)
+            if key in self._injected:
+                continue
+            line = f"- {hit.memory.name}: {' '.join(hit.memory.text.split())}"
+            if approx_tokens("\n".join([RECALL_LABEL, *lines, line])) > self.recall_budget:
+                continue
+            lines.append(line)
+            keys.append(key)
+            if len(keys) == self.recall_k:
+                break
+        message = self._pin_message("\n".join([RECALL_LABEL, *lines])) if lines else None
+        self._recall = _Recalled(turn=turn, message=message, keys=tuple(keys))
+        return self._recall
+
+    def _latest_user_text(self) -> Message | None:
+        """The latest user message, past artiik's own and instruction messages, if it has text."""
+        for message in reversed(self._history):
+            if self._is_own(message) or _is_instruction(message):
+                continue
+            if message.role == "user" and message.text.strip() and not message.tool_results:
+                return message
+            return None
+        return None
 
     def _pin_message(self, text: str) -> Message:
         if self.pin_role == "user":
@@ -1060,6 +1182,10 @@ class Context:
         del self._carried[: outgoing.carried]
         if outgoing.restated:
             self._restate = None
+        if outgoing.recall is not None:
+            self._recalled[id(outgoing.recall.turn)] = outgoing.recall.turn
+            self._injected.update(outgoing.recall.keys)
+            self._recall = None
 
     def _trace_outgoing(self, request: int, outgoing: _Outgoing) -> None:
         """Trace the pins a request delivers, with a receipt after a compaction."""
@@ -1467,6 +1593,11 @@ def _tool_name(api: Format, tool: JSONValue) -> JSONValue:
         function = tool.get("function")
         return function.get("name") if isinstance(function, dict) else None
     return tool.get("name")
+
+
+def _memory_key(hit: MemoryHit) -> str:
+    scope = ",".join(f"{key}={value}" for key, value in sorted(hit.memory.scope.items()))
+    return f"{scope}/{hit.memory.name}@{hit.memory.updated.isoformat()}"
 
 
 def _tally(messages: Sequence[Message]) -> Tally:

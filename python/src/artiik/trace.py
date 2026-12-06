@@ -13,7 +13,7 @@ class TraceEvent:
     """One thing artiik did or saw, tied to the request it happened on.
 
     ``kind`` is ``prepare``, ``record``, ``guard``, ``clearing``, ``fetch``,
-    ``compaction`` or ``pins``.
+    ``compaction``, ``pins`` or ``memory``.
     ``request`` numbers a context's ``prepare`` calls from 0, counting any that
     raised; a ``record`` event carries the number of the request it answers,
     and an event between requests the number of the next one. ``data`` holds
