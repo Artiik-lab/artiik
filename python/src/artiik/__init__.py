@@ -16,6 +16,7 @@ from artiik.compaction import (
 )
 from artiik.context import Context
 from artiik.errors import ArtiikError, BudgetError, FormatError, ValidationError
+from artiik.memory import Memory, MemoryHit, MemoryRecord
 from artiik.messages import (
     Block,
     Compaction,
@@ -34,7 +35,7 @@ from artiik.messages import (
     ToolUse,
 )
 from artiik.pins import Ledger, Pin
-from artiik.store import FileStore, MemoryStore, Store
+from artiik.store import FileStore, ListingStore, MemoryStore, Store
 from artiik.tokens import AnthropicTokenCounter, Estimator, TiktokenCounter, TokenCounter
 from artiik.trace import Trace, TraceEvent
 from artiik.usage import Usage
@@ -65,6 +66,10 @@ __all__ = [
     "JSONObject",
     "JSONValue",
     "Ledger",
+    "ListingStore",
+    "Memory",
+    "MemoryHit",
+    "MemoryRecord",
     "MemoryStore",
     "Message",
     "Opaque",

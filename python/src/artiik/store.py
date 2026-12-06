@@ -5,6 +5,9 @@ A store holds files by relative path, such as ``offload/3f2a.json``.
 directory by default. :class:`MemoryStore` keeps them in memory, for tests
 and short-lived agents. Any object with the same ``read`` and ``write``
 methods works too.
+
+Memory (:mod:`artiik.memory`) also lists and deletes files, so it needs a
+:class:`ListingStore`; both stores here are one.
 """
 
 from __future__ import annotations
@@ -33,6 +36,18 @@ class Store(Protocol):
         ...
 
 
+class ListingStore(Store, Protocol):
+    """A store that can also list and delete its files."""
+
+    def list(self, prefix: str = "") -> list[str]:
+        """The paths of the files under the directory ``prefix``, sorted; every file when empty."""
+        ...
+
+    def delete(self, path: str) -> bool:
+        """Delete a file. Returns whether there was one."""
+        ...
+
+
 class MemoryStore:
     """A store in memory: its files go away with it."""
 
@@ -46,6 +61,15 @@ class MemoryStore:
     def write(self, path: str, data: bytes) -> None:
         """Create or replace a file."""
         self._files[check_path(path)] = bytes(data)
+
+    def list(self, prefix: str = "") -> list[str]:
+        """The paths of the files under the directory ``prefix``, sorted; every file when empty."""
+        start = f"{check_path(prefix)}/" if prefix else ""
+        return sorted(path for path in self._files if path.startswith(start))
+
+    def delete(self, path: str) -> bool:
+        """Delete a file. Returns whether there was one."""
+        return self._files.pop(check_path(path), None) is not None
 
 
 class FileStore:
@@ -76,6 +100,30 @@ class FileStore:
         except BaseException:
             temporary.unlink(missing_ok=True)
             raise
+
+    def list(self, prefix: str = "") -> list[str]:
+        """The paths of the files under the directory ``prefix``, sorted; every file when empty.
+
+        Hidden files, whose names start with ``.``, are left out: they include
+        the temporary files of writes in progress.
+        """
+        base = self._file(prefix) if prefix else self.root
+        if not base.is_dir():
+            return []
+        found: list[str] = []
+        for file in base.rglob("*"):
+            relative = file.relative_to(self.root).parts
+            if file.is_file() and not any(part.startswith(".") for part in relative):
+                found.append("/".join(relative))
+        return sorted(found)
+
+    def delete(self, path: str) -> bool:
+        """Delete a file. Returns whether there was one."""
+        try:
+            self._file(path).unlink()
+        except (FileNotFoundError, IsADirectoryError, PermissionError):
+            return False
+        return True
 
     def _file(self, path: str) -> Path:
         return self.root.joinpath(*check_path(path).split("/"))
