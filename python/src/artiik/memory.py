@@ -119,7 +119,10 @@ class Memory:
       writes; ``scope`` by default. It must be visible from ``scope``.
     - ``half_life_days`` is how fast recency weighs less in recall.
     - ``max_file_chars`` caps the text of one memory.
-    - ``trace`` receives a ``memory`` event for every recall and tool command.
+    - ``trace`` receives a ``memory`` event for every recall and tool command,
+      numbered with ``request``. A :class:`~artiik.context.Context` given this
+      memory sets both: its own trace when there is none, and the number of
+      the request it's preparing.
     - ``now`` gives the current time, for tests.
     """
 
@@ -152,7 +155,8 @@ class Memory:
         self.max_file_chars = max_file_chars
         self.trace = trace
         self._now = now if now is not None else _utc_now
-        self._requests = 0
+        self.request = 0
+        """The request number memory events carry."""
 
     # The library API
 
@@ -567,7 +571,7 @@ class Memory:
 
     def _emit(self, **data: JSONValue) -> None:
         if self.trace is not None:
-            self.trace.emit("memory", self._requests, **data)
+            self.trace.emit("memory", self.request, **data)
 
 
 def visible(memory_scope: Scope, scope: Scope) -> bool:

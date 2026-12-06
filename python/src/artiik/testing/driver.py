@@ -107,7 +107,8 @@ def run_context(
     For each user turn: add it, then ``create(**context.prepare(**params))``,
     ``context.record(response)``, and run the pending tool calls, until the
     model answers without calling a tool. The context answers ``artiik_fetch``
-    calls when it clears tool output; ``environment`` runs the others. The
+    calls when it clears tool output, and memory tool calls when it has a
+    memory; ``environment`` runs the others. The
     results go in as the provider's JSON, the way an application adds them.
     """
     tools = environment if environment is not None else Environment()
@@ -155,12 +156,14 @@ def _answers(
     context: Context, calls: Sequence[ToolUse], environment: Environment
 ) -> list[JSONObject]:
     """The results of the pending calls, in the provider's format."""
-    results = [
-        context.fetch_result(call)
-        if call.name == FETCH_TOOL and isinstance(context.clearing, Clearing)
-        else answer(context.api, call.id, environment.run(call.name, call.input))
-        for call in calls
-    ]
+    results: list[JSONObject] = []
+    for call in calls:
+        if call.name == FETCH_TOOL and isinstance(context.clearing, Clearing):
+            results.append(context.fetch_result(call))
+        elif context.memory is not None and context.memory.is_tool_call(call):
+            results.append(context.memory_result(call))
+        else:
+            results.append(answer(context.api, call.id, environment.run(call.name, call.input)))
     if context.api is Format.ANTHROPIC_MESSAGES:
         return [{"role": "user", "content": list[JSONValue](results)}]
     return results

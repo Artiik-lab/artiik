@@ -3,17 +3,34 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
-from artiik import FileStore, Format, Memory, MemoryStore, ToolUse, Trace
+from artiik import Context, FileStore, Format, Memory, MemoryStore, Message, ToolUse, Trace
+from artiik.clearing import answer
+from artiik.formats._json import expect_list, expect_object
 from artiik.memory import ANTHROPIC_TOOL, MEMORY_TOOL, visible
 from artiik.messages import JSONObject, JSONValue
 from artiik.store import ListingStore
-from artiik.testing import Recall, assert_holds, check_scopes
+from artiik.testing import (
+    FakeAnthropic,
+    FakeOpenAI,
+    Recall,
+    Reply,
+    ScriptedPolicy,
+    ToolCall,
+    ToolLoopPolicy,
+    assert_holds,
+    check_all,
+    check_scopes,
+    default_request,
+    run_context,
+)
+from artiik.testing.driver import Create
 
 START = datetime(2026, 12, 1, tzinfo=UTC)
 
@@ -523,3 +540,175 @@ def test_tool_results_come_in_the_provider_format(fmt: Format, expected: JSONObj
     assert [event.data for event in trace.of("memory")] == [
         {"action": "tool", "command": "delete", "error": True}
     ]
+
+
+# Memory in a context
+
+
+def context_for(fmt: Format, memory: Memory, **options: Any) -> Context:
+    base = default_request(fmt)
+    params = {key: value for key, value in base.items() if key not in ("model", "tools")}
+    tools = cast(list[JSONValue], base["tools"])
+    return Context(fmt, model="fake-model", tools=tools, params=params, memory=memory, **options)
+
+
+def fake_for(fmt: Format, policy: Any) -> Create:
+    if fmt is Format.ANTHROPIC_MESSAGES:
+        return FakeAnthropic(policy=policy).messages.create
+    openai = FakeOpenAI(policy=policy)
+    if fmt is Format.OPENAI_RESPONSES:
+        return openai.responses.create
+    return openai.chat.completions.create
+
+
+def sent_texts(fmt: Format, request: Mapping[str, Any]) -> list[str]:
+    entries = request["input"] if fmt is Format.OPENAI_RESPONSES else request["messages"]
+    texts: list[str] = []
+    for entry in expect_list(entries, "entries"):
+        item = expect_object(entry, "entry")
+        content = item.get("content")
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            parts = [part for part in content if isinstance(part, dict)]
+            texts.append("".join(str(part.get("text", "")) for part in parts))
+    return texts
+
+
+def tool_names(fmt: Format, request: Mapping[str, Any]) -> list[str]:
+    names: list[str] = []
+    for tool in expect_list(request["tools"], "tools"):
+        item = expect_object(tool, "tool")
+        function = item.get("function")
+        name = function.get("name") if isinstance(function, dict) else item.get("name")
+        names.append(str(name))
+    return names
+
+
+def seeded_memory(trace: Trace | None = None) -> Memory:
+    store = MemoryStore()
+    clock = Clock()
+    Memory(store, scope={"user": "ana"}, now=clock).save(
+        "Billing deploys only on Fridays.", name="billing.md"
+    )
+    Memory(store, scope={"user": "bob"}, now=clock).save("Bob's billing secret.", name="secret.md")
+    Memory(store, scope={"user": "ana"}, now=clock).save("Ana answers in French.", name="lang.md")
+    return Memory(store, scope={"user": "ana", "session": "s1"}, trace=trace, now=clock)
+
+
+@pytest.mark.parametrize("fmt", list(Format))
+def test_recalled_memories_go_after_the_user_message_once(fmt: Format) -> None:
+    memory = seeded_memory()
+    ctx = context_for(fmt, memory)
+    ctx.add(Message.from_text("user", "When can billing deploy?"))
+    first = ctx.prepare()
+    texts = sent_texts(fmt, first)
+    assert texts[-2] == "When can billing deploy?"
+    assert "billing.md: Billing deploys only on Fridays." in texts[-1]
+    assert "secret" not in "\n".join(texts)
+    assert ctx.prepare() == first  # a retry sends the same memories
+
+    policy = ScriptedPolicy(
+        [Reply(tool_calls=(ToolCall(name="read_log", arguments={"path": "a.log"}),))]
+    )
+    ctx.record(fake_for(fmt, policy)(**first))
+    ctx.add(*_tool_answers(ctx))
+    second = ctx.prepare()
+    assert sum("Billing deploys" in text for text in sent_texts(fmt, second)) == 1
+
+    ctx.record(fake_for(fmt, ScriptedPolicy([Reply(text="Fridays.")]))(**second))
+    ctx.add(Message.from_text("user", "And does billing deploy in French?"))
+    third = sent_texts(fmt, ctx.prepare())
+    assert "lang.md: Ana answers in French." in third[-1]
+    assert sum("Billing deploys" in text for text in third) == 1  # not sent again
+
+
+@pytest.mark.parametrize("fmt", list(Format))
+def test_memory_sessions_keep_every_invariant(fmt: Format) -> None:
+    trace = Trace()
+    memory = seeded_memory(trace)
+    if fmt is Format.ANTHROPIC_MESSAGES:
+        fake = FakeAnthropic(policy=ToolLoopPolicy(calls_per_step=2))
+        create: Create = fake.messages.create
+    else:
+        fake = FakeOpenAI(policy=ToolLoopPolicy(calls_per_step=2))
+        create = (
+            fake.responses.create
+            if fmt is Format.OPENAI_RESPONSES
+            else fake.chat.completions.create
+        )
+    ctx = context_for(fmt, memory, budget=100_000)
+    run_context(ctx, create, [f"Turn {n}: check billing deploys." for n in range(4)])
+    recalls = recalls_of(trace)
+    assert recalls and all(event.request >= 0 for event in trace.of("memory"))
+    assert_holds(check_all(fake.calls, budget=100_000, recalls=recalls))
+
+
+@pytest.mark.parametrize("fmt", list(Format))
+def test_the_memory_tool_joins_the_tools(fmt: Format) -> None:
+    ctx = context_for(fmt, Memory(MemoryStore()))
+    ctx.add(Message.from_text("user", "Hi."))
+    names = tool_names(fmt, ctx.prepare())
+    assert names[-1] == ("memory" if fmt is Format.ANTHROPIC_MESSAGES else MEMORY_TOOL)
+    plain = context_for(fmt, Memory(MemoryStore()), memory_tool=False)
+    plain.add(Message.from_text("user", "Hi."))
+    assert "memory" not in tool_names(fmt, plain.prepare())
+
+
+def test_the_model_keeps_memories_through_the_tool() -> None:
+    store = MemoryStore()
+    memory = Memory(store, scope={"user": "ana"}, now=Clock())
+    ctx = context_for(Format.ANTHROPIC_MESSAGES, memory)
+    policy = ScriptedPolicy(
+        [
+            Reply(
+                tool_calls=(
+                    ToolCall(
+                        name="memory",
+                        arguments={
+                            "command": "create",
+                            "path": "/memories/prefs.md",
+                            "file_text": "Ana likes tables.",
+                        },
+                    ),
+                )
+            ),
+            Reply(text="Noted."),
+        ]
+    )
+    run_context(ctx, FakeAnthropic(policy=policy).messages.create, ["Remember I like tables."])
+    record = memory.get("prefs.md")
+    assert record is not None and record.text == "Ana likes tables."
+    later = context_for(Format.ANTHROPIC_MESSAGES, Memory(store, scope={"user": "ana"}))
+    later.add(Message.from_text("user", "Show it as tables?"))
+    assert (
+        "prefs.md: Ana likes tables." in sent_texts(Format.ANTHROPIC_MESSAGES, later.prepare())[-1]
+    )
+
+
+def test_recall_stays_within_its_budget() -> None:
+    memory = Memory(MemoryStore(), now=Clock())
+    for index in range(5):
+        memory.save(f"Deploy rule {index}: " + "words " * 60, name=f"rule-{index}.md")
+    ctx = context_for(Format.ANTHROPIC_MESSAGES, memory, recall_k=5, recall_budget=200)
+    ctx.add(Message.from_text("user", "Which deploy rule applies?"))
+    recalled = sent_texts(Format.ANTHROPIC_MESSAGES, ctx.prepare())[-1]
+    assert 0 < recalled.count("Deploy rule") < 5
+    assert len(recalled) <= 200 * 4
+
+
+def test_memory_options_are_checked() -> None:
+    with pytest.raises(ValueError, match="recall_k"):
+        Context("anthropic-messages", memory=Memory(MemoryStore()), recall_k=-1)
+    with pytest.raises(ValueError, match="recall_budget"):
+        Context("anthropic-messages", memory=Memory(MemoryStore()), recall_budget=0)
+    ctx = Context("anthropic-messages")
+    with pytest.raises(ValueError, match="needs a context with a memory"):
+        ctx.memory_result(ToolUse(id="c", name="memory", input={}))
+
+
+def _tool_answers(ctx: Context) -> list[JSONObject]:
+    results = [answer(ctx.api, call.id, "ok") for call in ctx.pending_tool_calls()]
+    if ctx.api is Format.ANTHROPIC_MESSAGES:
+        return [{"role": "user", "content": list[JSONValue](results)}]
+    return results
