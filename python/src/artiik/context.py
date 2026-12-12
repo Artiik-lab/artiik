@@ -492,6 +492,39 @@ class Context:
         )
         return usage
 
+    @property
+    def requests(self) -> int:
+        """How many requests the context has prepared: the number the next one gets."""
+        return self._requests
+
+    def reset(self, *entries: object) -> None:
+        """Start the conversation over from ``entries``, as :meth:`add` takes them.
+
+        For when the application rewrote its history, as :func:`artiik.wrap`
+        does when the caller edits earlier messages. Pins, the ledger, cleared
+        outputs and the memory stay; the next request restates the pins and
+        the ledger, as after a compaction, since the old prefix is gone.
+        """
+        self._history = []
+        self._tallies = []
+        self._sent = None
+        self._base = None
+        self._compaction_paused_until = None
+        self._carried = []
+        self._own = {}
+        self._outgoing = _Outgoing()
+        self._cleared = set()
+        self._held = False
+        self._recall = None
+        self._recalled = {}
+        self._injected = set()
+        self._new = []
+        self._retracting = []
+        self._restate = (
+            _Restate(summary=None) if self._pins or self._retired or self.ledger.entries else None
+        )
+        self.add(*entries)
+
     def estimate(self, **params: Any) -> int:
         """The estimated size of the next request's prompt, in tokens, as the guard sees it.
 

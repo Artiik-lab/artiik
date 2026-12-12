@@ -39,6 +39,7 @@ from artiik.store import FileStore, ListingStore, MemoryStore, Store
 from artiik.tokens import AnthropicTokenCounter, Estimator, TiktokenCounter, TokenCounter
 from artiik.trace import Trace, TraceEvent
 from artiik.usage import Usage
+from artiik.wrap import wrap
 
 __version__ = "0.2.0.dev0"
 
@@ -90,4 +91,5 @@ __all__ = [
     "Usage",
     "ValidationError",
     "__version__",
+    "wrap",
 ]
