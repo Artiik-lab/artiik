@@ -68,7 +68,7 @@ from artiik.errors import BudgetError
 from artiik.formats import anthropic_messages, openai_chat, openai_responses
 from artiik.formats._json import expect_list, expect_object, plain, to_json, to_object
 from artiik.guard import Trim, trim
-from artiik.memory import MEMORY_TOOL, Memory, MemoryHit
+from artiik.memory import Memory, MemoryHit
 from artiik.messages import (
     Block,
     Compaction,
@@ -645,21 +645,29 @@ class Context:
         self.trace.emit("fetch", self._requests, id=requested, found=True)
         return answer(self.api, call.id, content)
 
+    def is_memory_call(self, call: ToolUse) -> bool:
+        """Whether a call is for the memory tool this context offers."""
+        return (
+            self.memory is not None
+            and self.memory_tool
+            and self.memory.is_tool_call(call, self.api)
+        )
+
     def memory_result(self, call: ToolUse) -> JSONObject:
         """Answer a memory tool call with the tool result to add, in the provider's format.
 
         Add it like :meth:`fetch_result`'s::
 
             for call in ctx.pending_tool_calls():
-                if ctx.memory is not None and ctx.memory.is_tool_call(call):
+                if ctx.is_memory_call(call):
                     results.append(ctx.memory_result(call))
                 else:
                     results.append(run_tool(call))
         """
         if self.memory is None:
             raise ValueError("memory_result() needs a context with a memory")
-        if not self.memory.is_tool_call(call):
-            raise ValueError(f"{call.name!r} isn't a memory tool call")
+        if not self.is_memory_call(call):
+            raise ValueError(f"{call.name!r} isn't a call to this context's memory tool")
         self.memory.request = self._requests
         return self.memory.tool_result(self.api, call)
 
@@ -720,8 +728,16 @@ class Context:
         added: list[JSONValue] = []
         if isinstance(self.clearing, Clearing) and self.clearing.fetch and FETCH_TOOL not in names:
             added.append(fetch_tool(self.api))
-        if self.memory is not None and self.memory_tool and not names & {"memory", MEMORY_TOOL}:
-            added.append(self.memory.tool(self.api))
+        if self.memory is not None and self.memory_tool:
+            tool = self.memory.tool(self.api)
+            name = self.memory.tool_name(self.api)
+            if name not in names:
+                added.append(tool)
+            elif tool not in present:
+                raise ValueError(
+                    f"a tool of yours is named {name!r}, like the memory tool: rename it, "
+                    "or pass memory_tool=False to leave the memory tool out"
+                )
         return [*present, *added] if added else tools
 
     def _should_clear(self, size: int) -> bool:

@@ -160,7 +160,7 @@ def _answers(
     for call in calls:
         if call.name == FETCH_TOOL and isinstance(context.clearing, Clearing):
             results.append(context.fetch_result(call))
-        elif context.memory is not None and context.memory.is_tool_call(call):
+        elif context.is_memory_call(call):
             results.append(context.memory_result(call))
         else:
             results.append(answer(context.api, call.id, environment.run(call.name, call.input)))

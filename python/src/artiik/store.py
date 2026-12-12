@@ -77,6 +77,8 @@ class FileStore:
 
     Directories are created when a file is first written in them, and each
     write replaces the file in one step, so a reader never sees half a file.
+    A path that leads outside ``root`` through a symbolic link is refused, and
+    :meth:`list` leaves such files out.
     """
 
     def __init__(self, root: str | os.PathLike[str] = STORE_DIR) -> None:
@@ -113,7 +115,11 @@ class FileStore:
         found: list[str] = []
         for file in base.rglob("*"):
             relative = file.relative_to(self.root).parts
-            if file.is_file() and not any(part.startswith(".") for part in relative):
+            if (
+                file.is_file()
+                and not any(part.startswith(".") for part in relative)
+                and self._inside(file)
+            ):
                 found.append("/".join(relative))
         return sorted(found)
 
@@ -126,7 +132,14 @@ class FileStore:
         return True
 
     def _file(self, path: str) -> Path:
-        return self.root.joinpath(*check_path(path).split("/"))
+        file = self.root.joinpath(*check_path(path).split("/"))
+        if not self._inside(file):
+            raise ValueError(f"store path {path!r} leads outside the store through a link")
+        return file
+
+    def _inside(self, file: Path) -> bool:
+        """Whether a file, its links followed, stays under the root."""
+        return file.resolve().is_relative_to(self.root.resolve())
 
 
 def check_path(path: str) -> str:

@@ -298,9 +298,22 @@ class Memory:
                 }
                 return {"type": "function", "function": function}
 
-    def is_tool_call(self, call: ToolUse) -> bool:
-        """Whether a call is for the memory tool, native or not."""
-        return call.name in (ANTHROPIC_TOOL["name"], MEMORY_TOOL)
+    def tool_name(self, api: Format | str, *, native: bool = True) -> str:
+        """The name of the memory tool :meth:`tool` gives for the API."""
+        definition = self.tool(api, native=native)
+        function = definition.get("function")
+        name = function.get("name") if isinstance(function, dict) else definition.get("name")
+        assert isinstance(name, str)
+        return name
+
+    def is_tool_call(self, call: ToolUse, api: Format | str, *, native: bool = True) -> bool:
+        """Whether a call is for the memory tool :meth:`tool` gives for the API.
+
+        Only that tool's name counts: ``memory`` for Anthropic's native tool,
+        ``artiik_memory`` otherwise, so a tool of the caller's named ``memory``
+        in an OpenAI request stays the caller's.
+        """
+        return call.name == self.tool_name(api, native=native)
 
     def tool_result(self, api: Format | str, call: ToolUse) -> JSONObject:
         """Run a memory tool call and answer it in the API's format, as :meth:`run` does."""
@@ -339,6 +352,9 @@ class Memory:
                     )
         except _ToolError as error:
             result = (str(error), True)
+        except ValueError as error:
+            # The store refused a path, such as one that leads outside it through a link.
+            result = (f"Error: {error}", True)
         return self._done(name if isinstance(name, str) else "invalid", *result)
 
     # Tool commands

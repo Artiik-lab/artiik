@@ -445,6 +445,32 @@ def test_path_traversal_is_blocked(path: str, tmp_path: Path) -> None:
     assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")) in ([], ["store"])
 
 
+def test_links_out_of_the_store_are_refused(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("top secret")
+    store = FileStore(tmp_path / "store")
+    memory = Memory(store, scope={"user": "ana"}, now=Clock())
+    memory.run({"command": "create", "path": "/memories/ok.md", "file_text": "fine"})
+    scope_dir = tmp_path / "store" / "memories" / "1" / "user" / "ana"
+    (scope_dir / "leak.md").symlink_to(outside / "secret.txt")
+    (scope_dir / "linked").symlink_to(outside, target_is_directory=True)
+
+    text, error = memory.run({"command": "view", "path": "/memories/leak.md"})
+    assert error and "top secret" not in text
+    assert memory.run({"command": "view", "path": "/memories/linked/secret.txt"})[1] is True
+    created = memory.run(
+        {"command": "create", "path": "/memories/linked/new.md", "file_text": "escape"}
+    )
+    assert created[1] is True
+    listing, _ = memory.run({"command": "view", "path": "/memories"})
+    assert "ok.md" in listing and "leak.md" not in listing and "secret" not in listing
+    assert [record.name for record in memory.list()] == ["ok.md"]
+    assert sorted(path.name for path in outside.iterdir()) == ["secret.txt"]
+    with pytest.raises(ValueError, match="outside the store"):
+        store.read("memories/1/user/ana/leak.md")
+
+
 def test_the_tool_scope_is_its_own_directory() -> None:
     store = MemoryStore()
     clock = Clock()
@@ -535,7 +561,8 @@ def test_tool_results_come_in_the_provider_format(fmt: Format, expected: JSONObj
     trace = Trace()
     memory = Memory(MemoryStore(), trace=trace)
     call = ToolUse(id="c1", name="memory", input={"command": "delete", "path": "/memories/a.md"})
-    assert memory.is_tool_call(call)
+    assert memory.is_tool_call(call, Format.ANTHROPIC_MESSAGES)
+    assert not memory.is_tool_call(call, fmt) or fmt is Format.ANTHROPIC_MESSAGES
     assert memory.tool_result(fmt, call) == expected
     assert [event.data for event in trace.of("memory")] == [
         {"action": "tool", "command": "delete", "error": True}
@@ -684,6 +711,50 @@ def test_the_model_keeps_memories_through_the_tool() -> None:
     assert (
         "prefs.md: Ana likes tables." in sent_texts(Format.ANTHROPIC_MESSAGES, later.prepare())[-1]
     )
+
+
+@pytest.mark.parametrize("fmt", [Format.OPENAI_RESPONSES, Format.OPENAI_CHAT])
+def test_a_caller_tool_named_memory_stays_the_callers_on_openai(fmt: Format) -> None:
+    caller_tool: JSONObject = (
+        {"type": "function", "name": "memory", "parameters": {"type": "object"}}
+        if fmt is Format.OPENAI_RESPONSES
+        else {"type": "function", "function": {"name": "memory", "parameters": {"type": "object"}}}
+    )
+    ctx = Context(fmt, model="fake-model", tools=[caller_tool], memory=Memory(MemoryStore()))
+    ctx.add(Message.from_text("user", "Hi."))
+    assert tool_names(fmt, ctx.prepare()) == ["memory", MEMORY_TOOL]
+    assert not ctx.is_memory_call(ToolUse(id="c", name="memory", input={}))
+    assert ctx.is_memory_call(ToolUse(id="c", name=MEMORY_TOOL, input={}))
+    with pytest.raises(ValueError, match="isn't a call to this context's memory tool"):
+        ctx.memory_result(ToolUse(id="c", name="memory", input={}))
+
+
+def test_a_name_collision_with_the_memory_tool_is_refused() -> None:
+    tool: JSONObject = {"name": "memory", "input_schema": {"type": "object"}}
+    ctx = Context(
+        "anthropic-messages", model="fake-model", tools=[tool], memory=Memory(MemoryStore())
+    )
+    ctx.add(Message.from_text("user", "Hi."))
+    with pytest.raises(ValueError, match="memory_tool=False"):
+        ctx.prepare()
+    same = Context(
+        "anthropic-messages",
+        model="fake-model",
+        tools=[dict(ANTHROPIC_TOOL)],
+        memory=Memory(MemoryStore()),
+    )
+    same.add(Message.from_text("user", "Hi."))
+    assert tool_names(Format.ANTHROPIC_MESSAGES, same.prepare()) == ["memory"]
+    off = Context(
+        "anthropic-messages",
+        model="fake-model",
+        tools=[tool],
+        memory=Memory(MemoryStore()),
+        memory_tool=False,
+    )
+    off.add(Message.from_text("user", "Hi."))
+    off.prepare()
+    assert not off.is_memory_call(ToolUse(id="c", name="memory", input={}))
 
 
 def test_recall_stays_within_its_budget() -> None:
