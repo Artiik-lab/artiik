@@ -49,6 +49,7 @@ from artiik.testing.errors import FakeAPIError
 from artiik.testing.model import DigestSummarizer, Policy, Reply, Summarizer, ToolLoopPolicy
 from artiik.testing.objects import FakeObject
 from artiik.testing.recording import RecordedCall, entries, parse_system
+from artiik.testing.streams import FakeStream, stream_of
 from artiik.testing.tokens import DEFAULT, Tokenizer
 
 _Handler: TypeAlias = "Callable[[JSONObject, int, str | None], JSONObject]"
@@ -330,11 +331,15 @@ class _Responses:
     def __init__(self, client: FakeOpenAI) -> None:
         self._client = client
 
-    def create(self, **kwargs: object) -> FakeObject:
-        """Create a response, like ``client.responses.create``."""
+    def create(self, **kwargs: object) -> FakeObject | FakeStream:
+        """Create a response, like ``client.responses.create``; ``stream=True`` streams events."""
         client = self._client
+        stream = kwargs.pop("stream", False)
         handler = client._responses_create  # pyright: ignore[reportPrivateUsage]
-        return client._call("responses.create", Format.OPENAI_RESPONSES, kwargs, handler)  # pyright: ignore[reportPrivateUsage]
+        response = client._call("responses.create", Format.OPENAI_RESPONSES, kwargs, handler)  # pyright: ignore[reportPrivateUsage]
+        if stream:
+            return stream_of(Format.OPENAI_RESPONSES, response.to_dict(), {})
+        return response
 
     def compact(self, **kwargs: object) -> FakeObject:
         """Compact an input, like ``client.responses.compact``."""
@@ -347,11 +352,20 @@ class _Completions:
     def __init__(self, client: FakeOpenAI) -> None:
         self._client = client
 
-    def create(self, **kwargs: object) -> FakeObject:
-        """Create a chat completion, like ``client.chat.completions.create``."""
+    def create(self, **kwargs: object) -> FakeObject | FakeStream:
+        """Create a chat completion, like ``client.chat.completions.create``.
+
+        With ``stream=True`` it streams chunks, ending with usage when
+        ``stream_options={"include_usage": True}``.
+        """
         client = self._client
+        stream = kwargs.pop("stream", False)
+        options = kwargs.pop("stream_options", None) if stream else None
         handler = client._chat_create  # pyright: ignore[reportPrivateUsage]
-        return client._call("chat.completions.create", Format.OPENAI_CHAT, kwargs, handler)  # pyright: ignore[reportPrivateUsage]
+        response = client._call("chat.completions.create", Format.OPENAI_CHAT, kwargs, handler)  # pyright: ignore[reportPrivateUsage]
+        if stream:
+            return stream_of(Format.OPENAI_CHAT, response.to_dict(), {"stream_options": options})  # pyright: ignore[reportArgumentType]
+        return response
 
 
 class _Chat:

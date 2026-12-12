@@ -49,6 +49,7 @@ from artiik.testing.model import (
 )
 from artiik.testing.objects import FakeObject
 from artiik.testing.recording import RecordedCall
+from artiik.testing.streams import FakeAsyncStream, FakeStream, async_client
 from artiik.testing.tokens import Tokenizer
 
 __all__ = [
@@ -58,8 +59,10 @@ __all__ = [
     "Environment",
     "FakeAPIError",
     "FakeAnthropic",
+    "FakeAsyncStream",
     "FakeObject",
     "FakeOpenAI",
+    "FakeStream",
     "ForgetfulSummarizer",
     "Policy",
     "Prepare",
@@ -73,6 +76,7 @@ __all__ = [
     "ToolLoopPolicy",
     "Violation",
     "assert_holds",
+    "async_client",
     "check_all",
     "check_append_only",
     "check_budget",

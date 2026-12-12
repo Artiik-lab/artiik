@@ -58,6 +58,7 @@ from artiik.testing.errors import FakeAPIError
 from artiik.testing.model import DigestSummarizer, Policy, Reply, Summarizer, ToolLoopPolicy
 from artiik.testing.objects import FakeObject
 from artiik.testing.recording import RecordedCall
+from artiik.testing.streams import FakeStream, stream_of
 from artiik.testing.tokens import DEFAULT, Tokenizer
 
 FORMAT = Format.ANTHROPIC_MESSAGES
@@ -681,9 +682,13 @@ class _Messages:
         self._client = client
         self._beta = beta
 
-    def create(self, **kwargs: object) -> FakeObject:
-        """Send a request, like ``client.messages.create``."""
-        return self._client._create(kwargs, beta=self._beta)  # pyright: ignore[reportPrivateUsage]
+    def create(self, **kwargs: object) -> FakeObject | FakeStream:
+        """Send a request, like ``client.messages.create``; ``stream=True`` streams the events."""
+        stream = kwargs.pop("stream", False)
+        response = self._client._create(kwargs, beta=self._beta)  # pyright: ignore[reportPrivateUsage]
+        if stream:
+            return stream_of(FORMAT, response.to_dict(), {})
+        return response
 
     def count_tokens(self, **kwargs: object) -> FakeObject:
         """Count a request's input tokens, like ``client.messages.count_tokens``."""
